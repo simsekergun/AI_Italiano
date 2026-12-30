@@ -1,0 +1,1034 @@
+#!/usr/bin/env python
+# coding: utf-8
+
+# # 🇮🇹 İtalyanca C1 — Ders 53: La psicologia di un campione
+# 
+# **Düzey: C1** · sesli ders (MP3) ve altyazılı video (MP4) · İtalyanca anlatım, Türkçe yönergeler · yaklaşık 24–28 dakika
+# 
+# **Bu derste:** tecnica dell'intervista: domanda aperta, rilancio, silenzio · che cosa ha provato quando, mi riporti a quel momento · eludere, sviare, aprirsi · il cedimento, la tenuta, la pressione · avere la meglio
+# 
+# Livia intervista Damiano, ex campione olimpico di canottaggio, che a ventisette anni si fermò a metà gara. Non ne ha mai parlato. Si danno del lei.
+# 
+# Ses nasıl çalışır:
+# * **Türkçe yönerge → boşluk → İtalyanca cevap → boşluk.** İlk boşlukta cümleyi siz *söylersiniz*, ikincisinde İtalyan konuşmacının ardından *tekrarlarsınız*.
+# * **Boşlukların uzunluğu İtalyancaya bağlıdır.** Her boşluk, İtalyanca klibin ölçülen süresinden hesaplanır:
+#   * cevap boşluğu = `PAUSE_SCALE × clamp(THINK_MS + SAY_FACTOR × d_it)`
+#   * tekrar boşluğu = `PAUSE_SCALE × clamp(REPEAT_BASE_MS + REPEAT_FACTOR × d_it)`
+# * **Türkçe anlatıcı** (`tr-TR-AhmetNeural`; kadın sesi için `tr-TR-EmelNeural`) ve **iki İtalyanca ses** (kadın/erkek), hepsi `edge-tts` ile üretilen nöral sesler. Bir klip üretilemezse otomatik olarak `gTTS` kullanılır.
+# * Parça parça kurma (`politana → metropolitana`), tekrarlanan kelimeler (`x2`, `x3`, isteğe bağlı yavaş tekrar), önceki cümlelerin aralıklı tekrarı, canlandırmalar ve diyaloglar.
+# 
+# 
+
+# In[ ]:
+
+
+get_ipython().run_line_magic('pip', 'install -q -U edge-tts gTTS pydub numpy pillow')
+# -U edge-tts'i güncel tutar: ses hizmeti ara sıra değişir ve eski sürümler çalışmaz olur.
+# pydub ve video için ffmpeg gerekir. Terminalde bir kez çalıştırın:  conda install -c conda-forge ffmpeg
+
+
+# ## 1 · Ayarlar
+
+# In[ ]:
+
+
+#@title Ses, hız ve boşluk ayarları { display-mode: "form" }
+LESSON_NAME   = "C1_Ders53_Psicologia_di_un_campione"  #@param {type:"string"}
+ENGINE        = "edge"   #@param ["edge", "gtts"]
+VOICE_TR      = "tr-TR-AhmetNeural"  #@param ["tr-TR-AhmetNeural", "tr-TR-EmelNeural"]
+VOICE_IT_F    = "it-IT-ElsaNeural"    #@param ["it-IT-ElsaNeural", "it-IT-IsabellaNeural"]
+VOICE_IT_M    = "it-IT-DiegoNeural"   #@param ["it-IT-DiegoNeural", "it-IT-GiuseppeNeural"]
+TR_RATE       = "+0%"    #@param {type:"string"}
+IT_RATE       = "+0%"   #@param {type:"string"}
+SLOW_RATE     = "-10%"   #@param {type:"string"}
+
+#@markdown **Boşluklar** (ms).  `d_it` = İtalyanca klibin süresi.
+PAUSE_SCALE    = 1.0    #@param {type:"slider", min:0.6, max:1.8, step:0.05}
+THINK_MS       = 1500   #@param {type:"integer"}
+SAY_FACTOR     = 1.5    #@param {type:"number"}
+MIN_ANSWER_MS  = 2500   #@param {type:"integer"}
+MAX_ANSWER_MS  = 12000  #@param {type:"integer"}
+REPEAT_BASE_MS = 1000   #@param {type:"integer"}
+REPEAT_FACTOR  = 1.3    #@param {type:"number"}
+MIN_REPEAT_MS  = 1800   #@param {type:"integer"}
+MAX_REPEAT_MS  = 10000  #@param {type:"integer"}
+USE_PIANO      = True   #@param {type:"boolean"}
+
+import os
+CFG = dict(ENGINE=ENGINE, VOICE_TR=VOICE_TR, VOICE_IT_F=VOICE_IT_F, VOICE_IT_M=VOICE_IT_M,
+           TR_RATE=TR_RATE, IT_RATE=IT_RATE, SLOW_RATE=SLOW_RATE, PAUSE_SCALE=PAUSE_SCALE,
+           THINK_MS=THINK_MS, SAY_FACTOR=SAY_FACTOR, MIN_ANSWER_MS=MIN_ANSWER_MS, MAX_ANSWER_MS=MAX_ANSWER_MS,
+           REPEAT_BASE_MS=REPEAT_BASE_MS, REPEAT_FACTOR=REPEAT_FACTOR,
+           MIN_REPEAT_MS=MIN_REPEAT_MS, MAX_REPEAT_MS=MAX_REPEAT_MS,
+           NARRATION_GAP_MS=700, DIALOGUE_GAP_MS=600, SECTION_GAP_MS=1200,
+           # deneme hesabı için konuşma hızı modeli (yaklaşık)
+           IT_SYL_PER_S=4.6, TR_WORDS_PER_S=2.1, CLIP_PAD_MS=570,
+           CACHE_DIR=os.path.expanduser("~/ItalianTTS_cache"), USE_PIANO=USE_PIANO,
+           PIANO_URL="https://csee.umbc.edu/~simsek/Cepheden.mp3")
+
+
+# ## 2 · Seslendirme motoru
+
+# In[ ]:
+
+
+import os, sys, re, json, threading, time, hashlib, subprocess, tempfile, urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pydub import AudioSegment
+from pydub.utils import mediainfo
+
+# ----------------------------------------------------------------------------
+# Metin etiketleri (her satırda bir tane; boş satırlar ve # ile başlayanlar atlanır)
+#   (section) Başlık                -> yalnızca dökümde görünen işaret (ses yok)
+#   (narrator) Türkçe metin         -> Türkçe anlatıcı. {süslü parantez} = cümlenin
+#                                      içine giren İtalyanca, örneğin
+#                                      "Görüşme saati: {ricevimento}."
+#                                      Art arda iki {..} ("{un collega}. {un collega}")
+#                                      arasına kısa bir boşluk konur.
+#   (it F) testo  / (it M) testo    -> İtalyanca replik (diyalog), kadın / erkek sesi
+#   (repeat [x2] [slow] [F|M]) testo-> İtalyanca örnek + TEKRAR etmeniz için boşluk.
+#   (prompt [x2] [F|M]) Türkçe || Italiano
+#   (build) zione | iscrizione      -> parça parça kurma: her parça + tekrar boşluğu
+#   (pause 3)                       -> saniye olarak sessizlik
+#   (turkish) / (italian)           -> narrator / it F ile aynı
+#
+# İsteğe bağlı ayarlar (hepsinin varsayılan değeri var):
+#   NARR_IT_GAP_MS   anlatıcı satırında art arda iki {..} arasındaki boşluk (700)
+#   DIALOGUE_RATE    (it F)/(it M) repliklerinin konuşma hızı (varsayılan IT_RATE)
+#   DIALOGUE_GAP_MS  her replikten sonraki boşluk
+#   VOICE_IT_INLINE  anlatımın içindeki {..} kelimelerini okuyan İtalyanca ses
+#                    (varsayılan it-IT-ElsaNeural, yalnızca İtalyanca bir ses)
+# ----------------------------------------------------------------------------
+
+VOWELS = "aeiouàèéìíòóùúy"
+DLG = "dlg"          # iş kaydındaki işaret: diyalog repliği (DIALOGUE_RATE kullanır)
+
+
+def italian_syllables(text):
+    """Kabaca İtalyanca hece sayısı (ünlü grupları); yalnızca süre tahmini için."""
+    words = re.findall(r"[A-Za-zÀ-ÿ']+", text.lower())
+    n = 0
+    for w in words:
+        n += max(1, len(re.findall(f"[{VOWELS}]+", w)))
+    return n
+
+
+# Türkçe ses yabancı adları doğru okusun diye yalnızca SESLENDİRMEDE kullanılan
+# yazımlar; altyazılar ve döküm değişmez. Yanlış okunan bir ad olursa buraya ekleyin.
+TR_SAY = {
+    "Marco": "Marko", "Chiara": "Kiara", "Luca": "Luka", "Giulia": "Culya",
+    "Bologna": "Bolonya", "Puglia": "Pulya", 
+    "Botticelli": "Botiçelli", "Risorgimento": "Risorcimento", "ragù": "ragu",
+    "congiuntivo": "konjuntivo", "geniale": "ceniale", 
+    "Azzurri": "Adzurri", "Taglia": "Talya", "aggiungi": "acunci", "Chopin": "Şopen",
+    "Descartes": "Dekart", "Rayleigh": "Reyli", "Edinburgh": "Edinburg", "New York": "Nüvyork",
+    "Newton": "Nivton", "Conti": "Konti", "Caterina": "Katerina", "Risotto": "Rizotto", "risotto": "rizotto", "Settimio": "Settimyo", "corrente": "korrente", "Franco": "Franko", "Ciro": "Çiro", "orecchiette": "orekkiyette", "Orecchiette": "Orekkiyette", "epidural": "epidural", "Giulia": "Culya", "Sergio": "Sercio", "Gianni": "Canni", "Christian": "Kristiyan", "Alice": "Aliçe", "Riccardo": "Rikkardo", "Gennaro": "Cennaro", "Carla": "Karla", "Chiara": "Kiyara", "Bianchi": "Byanki", "Maniglia": "Manilya", "Matilde": "Matilde", "Francesca": "Françeska", "Nicola": "Nikola", "Luca": "Luka", "Puglia": "Pulya", "Sofia": "Sofya", "Mazzini": "Matsini",
+    "Lucca": "Lukka", "Lorenzo": "Lorentso", "Greco": "Greko", "Costa": "Kosta", "Perugia": "Perucya", "Ricci": "Riççi", "Orsini": "Orsini", "Capri": "Kapri", "Fabbri": "Fabri", "Trieste": "Triyeste", "cappuccino": "kapuçino", "Cappuccino": "Kapuçino", "fettuccine": "fettuçine", "watt": "vat", "pizza": "pitsa", "dx": "de iks",
+}
+_TR_SAY_RE = re.compile(r"\b(" + "|".join(map(re.escape, sorted(TR_SAY, key=len, reverse=True))) + r")(?=\b|lu)")
+
+
+def tr_say(text):
+    return _TR_SAY_RE.sub(lambda m: TR_SAY[m.group(1)], text)
+
+
+class LessonTTS:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        for k in ("TR_RATE", "IT_RATE", "SLOW_RATE", "DIALOGUE_RATE"):   # edge-tts işaret ister: "0%" -> "+0%"
+            if k in cfg and cfg[k][:1] not in "+-":
+                cfg[k] = "+" + cfg[k]
+        os.makedirs(cfg["CACHE_DIR"], exist_ok=True)
+        cfg.setdefault("NARR_IT_GAP_MS", 700)
+        cfg.setdefault("DIALOGUE_RATE", cfg["IT_RATE"])
+        cfg.setdefault("VOICE_IT_INLINE", "it-IT-ElsaNeural")
+        for k in ("VOICE_IT_F", "VOICE_IT_M", "VOICE_IT_INLINE"):
+            if "multilingual" in cfg[k].lower():
+                print(f"⚠️ {k} = {cfg[k]} çok dilli bir ses: dili metinden tahmin eder "
+                      f"ve tek İtalyanca kelimeleri yanlış dilde okuyabilir.")
+        self.piano_clip_path = self._download_piano_clip() if cfg.get("USE_PIANO") else None
+
+    # ------------------------------------------------------------------ parsing
+    def parse(self, script):
+        events = []
+        voice_toggle = 0
+        for raw in script.split("\n"):
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = re.match(r"^\(([^)]*)\)\s*(.*)$", line)
+            if not m:
+                print(f"⚠️ etiketsiz satır atlandı: {line[:60]}")
+                continue
+            tag, body = m.group(1).strip().lower(), m.group(2).strip()
+            words = tag.split()
+            head = words[0]
+            reps = 1
+            for w in words:
+                if re.fullmatch(r"x\d", w):
+                    reps = int(w[1])
+            slow = "slow" in words
+            gender = "M" if "m" in words else ("F" if "f" in words else None)
+
+            if head in ("section",):
+                events.append(("section", {"title": body}))
+            elif head in ("narrator", "turkish", "english", "tr"):
+                events.append(("narrator", {"text": body}))
+            elif head in ("it", "italian", "italiano"):
+                events.append(("it", {"text": body, "g": gender or "F"}))
+            elif head == "repeat":
+                if gender is None:
+                    gender = "FM"[voice_toggle % 2]; voice_toggle += 1
+                events.append(("repeat", {"text": body, "g": gender, "reps": reps, "slow": slow}))
+            elif head == "prompt":
+                if "||" not in body:
+                    print(f"⚠️ '||' içermeyen prompt atlandı: {body[:60]}"); continue
+                tr, it = [s.strip() for s in body.split("||", 1)]
+                if gender is None:
+                    gender = "FM"[voice_toggle % 2]; voice_toggle += 1
+                events.append(("prompt", {"tr": tr, "it": it, "g": gender, "reps": reps, "slow": slow}))
+            elif head == "build":
+                pieces = [p.strip().lstrip("-") for p in body.split("|") if p.strip()]
+                events.append(("build", {"pieces": pieces, "g": gender or "F"}))
+            elif head == "pause":
+                sec = float(words[1]) if len(words) > 1 else float(body or 1)
+                events.append(("pause", {"ms": int(sec * 1000)}))
+            else:
+                print(f"⚠️ bilinmeyen etiket ({tag}) atlandı")
+        return events
+
+    # ------------------------------------------------------------------ pauses
+    def answer_pause(self, it_ms):
+        c = self.cfg
+        p = c["THINK_MS"] + c["SAY_FACTOR"] * it_ms
+        return int(c["PAUSE_SCALE"] * min(max(p, c["MIN_ANSWER_MS"]), c["MAX_ANSWER_MS"]))
+
+    def repeat_pause(self, it_ms):
+        c = self.cfg
+        p = c["REPEAT_BASE_MS"] + c["REPEAT_FACTOR"] * it_ms
+        return int(c["PAUSE_SCALE"] * min(max(p, c["MIN_REPEAT_MS"]), c["MAX_REPEAT_MS"]))
+
+    # ------------------------------------------------------------------ TTS jobs
+    # Bir iş (text, lang, g, mode) biçimindedir: g = "F" | "M" | "I" (anlatımın içindeki
+    # İtalyanca kelime); mode = False (normal) | True (yavaş) | DLG (diyalog hızı).
+    def _voice(self, lang, g):
+        c = self.cfg
+        if lang == "tr":
+            return c["VOICE_TR"]
+        if g == "I":
+            return c["VOICE_IT_INLINE"]
+        return c["VOICE_IT_M"] if g == "M" else c["VOICE_IT_F"]
+
+    def _rate(self, lang, mode):
+        c = self.cfg
+        if mode is True:
+            return c["SLOW_RATE"]
+        if mode == DLG:
+            return c["DIALOGUE_RATE"]
+        return c["TR_RATE"] if lang == "tr" else c["IT_RATE"]
+
+    def _dlg_mode(self):
+        # Hızlar eşitse normal İtalyanca klipleri (ve önbelleği) yeniden kullan
+        return DLG if self.cfg["DIALOGUE_RATE"] != self.cfg["IT_RATE"] else False
+
+    @staticmethod
+    def _split_narration(text):
+        """'Ev: {casa}. Dişildir.' -> [('tr','Ev:'),('it','casa'),('tr','Dişildir.')]"""
+        parts = []
+        for i, chunk in enumerate(re.split(r"\{(.*?)\}", text)):
+            chunk = chunk.strip()
+            if re.search(r"\w", chunk):          # yalnızca noktalama olan parçaları atla
+                parts.append(("it", chunk) if i % 2 else ("tr", chunk.lstrip(" .,:;")))
+        return parts
+
+    @staticmethod
+    def _narr_g(lang):
+        return "I" if lang == "it" else "F"
+
+    def jobs_for(self, events):
+        jobs = set()
+        for kind, d in events:
+            if kind == "narrator":
+                for lang, chunk in self._split_narration(d["text"]):
+                    jobs.add((chunk, lang, self._narr_g(lang), False))
+            elif kind == "it":
+                jobs.add((d["text"], "it", d["g"], self._dlg_mode()))
+            elif kind in ("repeat", "prompt"):
+                it = d["text"] if kind == "repeat" else d["it"]
+                jobs.add((it, "it", d["g"], False))
+                if d["slow"]:
+                    jobs.add((it, "it", d["g"], True))
+                if kind == "prompt":
+                    for lang, chunk in self._split_narration(d["tr"]):   # yönergedeki {…} = İtalyanca ses
+                        jobs.add((chunk, lang, self._narr_g(lang), False))
+            elif kind == "build":
+                for p in d["pieces"]:
+                    jobs.add((p, "it", d["g"], False))
+        return sorted(jobs, key=str)
+
+    def _cache_path(self, job, engine="edge"):
+        text, lang, g, mode = job
+        text = tr_say(text) if lang == "tr" else text
+        rate = self.cfg["TR_RATE"] if lang == "tr" else self.cfg["IT_RATE"]
+        if mode == DLG:
+            rate = self.cfg["DIALOGUE_RATE"]
+        # anahtar düzeni: metin, ses, hız
+        key = json.dumps([text, self._voice(lang, g), mode is True, self.cfg["ENGINE"],
+                          rate, self.cfg["SLOW_RATE"]])
+        suffix = "" if engine == self.cfg["ENGINE"] else f"_{engine}"
+        return os.path.join(self.cfg["CACHE_DIR"], hashlib.md5(key.encode()).hexdigest() + suffix + ".mp3")
+
+    def _synth_edge(self, job, path):
+        text, lang, g, mode = job
+        text = tr_say(text) if lang == "tr" else text
+        tmp = f"{path}.{threading.get_ident()}.tmp.mp3"        # önce yaz, sonra adlandır: yarım dosya kalmaz
+        cmd = [sys.executable, "-m", "edge_tts", f"--voice={self._voice(lang, g)}", f"--rate={self._rate(lang, mode)}",
+               f"--text={text}", f"--write-media={tmp}"]
+        proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("https_proxy")
+        if proxy:
+            cmd.append(f"--proxy={proxy}")
+        r = subprocess.run(cmd, capture_output=True, timeout=60)
+        if r.returncode != 0:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            msg = (r.stderr or b"").decode(errors="ignore").strip().splitlines()
+            raise RuntimeError(msg[-1] if msg else f"edge-tts çıkış kodu {r.returncode}")
+        os.replace(tmp, path)
+
+    def _synth_gtts(self, job, path):
+        from gtts import gTTS
+        text, lang, g, mode = job
+        text = tr_say(text) if lang == "tr" else text
+        tmp = f"{path}.{threading.get_ident()}.tmp.mp3"
+        gTTS(text=text, lang=lang, slow=(mode is True)).save(tmp)
+        os.replace(tmp, path)
+
+    @staticmethod
+    def _clip_ok(job, path):
+        if not (os.path.exists(path) and os.path.getsize(path) > 0):
+            return False
+        try:
+            a = AudioSegment.from_file(path)
+        except Exception:
+            return False
+        n = italian_syllables(job[0]) if job[1] == "it" else 1.5 * len(job[0].split())
+        return len(a) >= 1000 * n / 12 and a.dBFS > -60
+
+    @staticmethod
+    def _looks_like_gtts(path):
+        """Edge klipleri 48 kb/s, gTTS klipleri 32 kb/s. Önbellekte kalmış yavaş,
+        robotik gTTS kliplerini bulup yeniler."""
+        try:
+            return int(mediainfo(path).get("bit_rate", 48000)) < 40000
+        except Exception:
+            return False
+
+    def _synth_one(self, job):
+        main = self.cfg["ENGINE"]
+        path = self._cache_path(job, main)
+        if self._clip_ok(job, path) and not (main == "edge" and self._looks_like_gtts(path)):
+            return job, path, "cached", None
+        err, main_err = None, None
+        engines = [main] + (["gtts"] if main != "gtts" else [])
+        for eng in engines:
+            p = self._cache_path(job, eng)        # yedek sesin kendi dosya adı var
+            for attempt in range(4):
+                try:
+                    (self._synth_edge if eng == "edge" else self._synth_gtts)(job, p)
+                    if self._clip_ok(job, p):
+                        return job, p, eng, main_err
+                    err = f"{eng}: boş ya da kesik ses"
+                except Exception as e:
+                    err = f"{eng}: {e}"
+                if eng == main:
+                    main_err = err
+                time.sleep(2 * (attempt + 1))
+        return job, None, err, main_err
+
+    def synthesize_all(self, events, workers=4):
+        jobs = self.jobs_for(events)
+        # Aynı önbellek dosyasını paylaşan işler (örneğin anlatımdaki bir {kelime} ve
+        # build satırındaki aynı kelime) yalnızca bir kez üretilir.
+        groups = {}
+        for job in jobs:
+            groups.setdefault(self._cache_path(job, self.cfg["ENGINE"]), []).append(job)
+        reps = [g[0] for g in groups.values()]
+        print(f"🗣️  {len(reps)} farklı klip seslendirilecek (önbellektekiler yeniden kullanılır)...")
+        self.clips, self.failed, self.fallback = {}, [], []
+        main_errors = []
+        with ThreadPoolExecutor(workers) as ex:
+            for i, (job, path, how, main_err) in enumerate(ex.map(self._synth_one, reps), 1):
+                seg = None
+                if path:
+                    try:
+                        seg = AudioSegment.from_file(path)
+                    except Exception:             # okunamayan dosya: sil ve yeniden üret
+                        os.remove(path)
+                        job, path, how, main_err = self._synth_one(job)
+                        seg = AudioSegment.from_file(path) if path else None
+                if seg is not None:
+                    if how == "gtts" and self.cfg["ENGINE"] != "gtts":
+                        self.fallback.append(job)
+                        if main_err:
+                            main_errors.append(main_err)
+                else:
+                    self.failed.append((job, how))
+                    seg = AudioSegment.silent(duration=1000)
+                for j in groups[self._cache_path(job, self.cfg["ENGINE"])]:
+                    self.clips[j] = seg
+                if i % 100 == 0 or i == len(reps):
+                    print(f"   {i}/{len(reps)} tamam")
+        if self.fallback:
+            print(f"⚠️ {len(self.fallback)} klip bu kez yedek gTTS sesiyle üretildi; "
+                  f"sonra yeniden çalıştırın, edge-tts ile tekrar denenir. Örnek: {self.fallback[0][0][:60]}")
+            if main_errors:
+                print(f"   edge-tts mesajı: {main_errors[0][:200]}")
+            if len(self.fallback) > len(reps) // 4:
+                print("   Kliplerin çoğu edge-tts ile üretilemedi:  %pip install -U edge-tts  ile güncelleyip çekirdeği yeniden başlatın.")
+        if self.failed:
+            print(f"⚠️ {len(self.failed)} klip üretilemedi (yerine 1 sn sessizlik kondu), örnek: {self.failed[0]}")
+
+    def clip(self, text, lang, g="F", mode=False):
+        return self.clips[(text, lang, g, mode)]
+
+    # ------------------------------------------------------------------ assembly
+    def assemble(self, events):
+        """Sesi ve onunla birlikte self.timeline listesini kurar: her ses parçası için
+        kim konuşuyor (N anlatıcı, F, M ya da sessizlikte None), İtalyanca / Türkçe
+        altyazı ve kip (speak, answer, repeat, pause)."""
+        c = self.cfg
+        S = AudioSegment.silent
+        out = S(duration=300)
+        transcript, self.timeline = [], []
+        state = {"section": ""}
+
+        def stamp(label, text):
+            ms = len(out)
+            transcript.append(f"[{ms//60000:02d}:{(ms//1000)%60:02d}] {label:9s} {text}")
+
+        def add(seg, who=None, it="", tr="", mode="speak", rich=None):
+            nonlocal out
+            t0 = len(out)
+            out += seg
+            self.timeline.append(dict(t0=t0, t1=len(out), who=who, it=it, tr=tr,
+                                      mode=mode, rich=rich, sec=state["section"]))
+
+        for kind, d in events:
+            if kind == "section":
+                stamp("BÖLÜM", "=== " + d["title"] + " ===")
+                state["section"] = d["title"]
+                add(S(duration=c["SECTION_GAP_MS"]), mode="pause")
+            elif kind == "pause":
+                add(S(duration=int(d["ms"] * c["PAUSE_SCALE"])), mode="pause")
+            elif kind == "narrator":
+                stamp("ANLATICI", d["text"])
+                parts = self._split_narration(d["text"])
+                rich = [[lang, chunk] for lang, chunk in parts]
+                prev = None
+                for lang, chunk in parts:
+                    if prev == "it" and lang == "it":
+                        add(S(duration=c["NARR_IT_GAP_MS"]), rich=rich, mode="pause")
+                    add(self.clip(chunk, lang, self._narr_g(lang)), "N" if lang == "tr" else "F", rich=rich)
+                    add(S(duration=120), rich=rich, mode="pause")
+                    prev = lang
+                add(S(duration=c["NARRATION_GAP_MS"]), rich=rich, mode="pause")
+            elif kind == "it":
+                stamp(f"IT-{d['g']}", d["text"])
+                add(self.clip(d["text"], "it", d["g"], self._dlg_mode()), d["g"], it=d["text"])
+                add(S(duration=c["DIALOGUE_GAP_MS"]), it=d["text"], mode="pause")
+            elif kind == "repeat":
+                stamp("TEKRAR", d["text"] + (f"  (x{d['reps']})" if d["reps"] > 1 else ""))
+                normal = self.clip(d["text"], "it", d["g"])
+                for r in range(d["reps"]):
+                    seg = self.clip(d["text"], "it", d["g"], True) if (d["slow"] and r > 0) else normal
+                    add(seg, d["g"], it=d["text"])
+                    add(S(duration=self.repeat_pause(len(seg))), it=d["text"], mode="repeat")
+            elif kind == "prompt":
+                stamp("SORU", d["tr"] + "  ->  " + d["it"])
+                normal = self.clip(d["it"], "it", d["g"])
+                tr_plain = re.sub(r"[{}]", "", d["tr"])
+                for lang, chunk in self._split_narration(d["tr"]):
+                    add(self.clip(chunk, lang, self._narr_g(lang)), "N" if lang == "tr" else "F", tr=tr_plain)
+                    add(S(duration=80), tr=tr_plain, mode="pause")
+                add(S(duration=self.answer_pause(len(normal))), tr=tr_plain, mode="answer")
+                for r in range(d["reps"]):
+                    seg = self.clip(d["it"], "it", d["g"], True) if (d["slow"] and r > 0) else normal
+                    add(seg, d["g"], it=d["it"], tr=tr_plain)
+                    add(S(duration=self.repeat_pause(len(seg))), it=d["it"], tr=tr_plain, mode="repeat")
+            elif kind == "build":
+                stamp("KUR", " | ".join(d["pieces"]))
+                for p in d["pieces"]:
+                    seg = self.clip(p, "it", d["g"])
+                    add(seg, d["g"], it=p)
+                    add(S(duration=self.repeat_pause(len(seg))), it=p, mode="repeat")
+        return out, transcript
+
+    # ------------------------------------------------------------------ dry run
+    def estimate(self, events):
+        c = self.cfg
+        pad = c["CLIP_PAD_MS"]
+        it_ms = lambda t, slow=False: pad + 1000 * italian_syllables(t) / (c["IT_SYL_PER_S"] * (0.75 if slow else 1))
+        tr_ms = lambda t: pad + 1000 * len(t.split()) / c["TR_WORDS_PER_S"]
+        total, counts = 0.0, {}
+        for kind, d in events:
+            counts[kind] = counts.get(kind, 0) + 1
+            if kind == "section":
+                total += c["SECTION_GAP_MS"]
+            elif kind == "pause":
+                total += d["ms"] * c["PAUSE_SCALE"]
+            elif kind == "narrator":
+                prev = None
+                for lang, chunk in self._split_narration(d["text"]):
+                    if prev == "it" and lang == "it":
+                        total += c["NARR_IT_GAP_MS"]
+                    total += (tr_ms(chunk) if lang == "tr" else it_ms(chunk)) + 120
+                    prev = lang
+                total += c["NARRATION_GAP_MS"]
+            elif kind == "it":
+                total += it_ms(d["text"]) + c["DIALOGUE_GAP_MS"]
+            elif kind in ("repeat", "prompt"):
+                it = d["text"] if kind == "repeat" else d["it"]
+                if kind == "prompt":
+                    total += tr_ms(re.sub(r"[{}]", "", d["tr"])) + self.answer_pause(it_ms(it))
+                for r in range(d["reps"]):
+                    m = it_ms(it, d["slow"] and r > 0)
+                    total += m + self.repeat_pause(m)
+            elif kind == "build":
+                for p in d["pieces"]:
+                    m = it_ms(p); total += m + self.repeat_pause(m)
+        return total / 1000, counts
+
+    # ------------------------------------------------------------------ main
+    def _download_piano_clip(self):
+        url = self.cfg.get("PIANO_URL")
+        try:
+            print("🎹 Açılış/kapanış müziği indiriliyor...")
+            p = tempfile.NamedTemporaryFile(suffix=".mp3", delete=False).name
+            urllib.request.urlretrieve(url, p)
+            return p
+        except Exception as e:
+            print(f"⚠️ Müzik indirilemedi: {e}")
+            return None
+
+    def build(self, script, output_file):
+        events = self.parse(script)
+        self.synthesize_all(events)
+        print("🎧 Ders birleştiriliyor...")
+        audio, transcript = self.assemble(events)
+        offset = 0
+        if self.piano_clip_path and os.path.exists(self.piano_clip_path):
+            piano = AudioSegment.from_file(self.piano_clip_path)[:10000]
+            intro = piano.fade_in(1500).fade_out(1500)
+            outro = piano.fade_in(1000).fade_out(3000)
+            offset = len(intro) + 500
+            audio = intro + AudioSegment.silent(duration=500) + audio + AudioSegment.silent(duration=800) + outro
+        audio.export(output_file, format="mp3", bitrate="96k")
+        base = os.path.splitext(output_file)[0]
+        txt = base + "_transcript.txt"
+        with open(txt, "w", encoding="utf-8") as f:
+            f.write("\n".join(transcript))
+        for e in self.timeline:                       # video için zaman çizelgesi
+            e["t0"] += offset; e["t1"] += offset
+        with open(base + "_timeline.json", "w", encoding="utf-8") as f:
+            json.dump(dict(title=os.path.basename(base), duration=len(audio),
+                           segments=self.timeline), f, ensure_ascii=False)
+        print(f"✅ {output_file}: {len(audio)/60000:.1f} dk   |   döküm: {txt}   |   video için zaman çizelgesi kaydedildi")
+        return output_file, txt
+
+
+# ## 3 · Ders metni (C1, Ders 53)
+# 
+# Her satır bir ses olayıdır. Etiketler:
+# 
+# | etiket | ne duyarsınız |
+# |---|---|
+# | `(narrator) metin {italiano}` | Türkçe anlatıcı; `{ }` içindeki metni İtalyanca ses okur |
+# | `(it F) …` / `(it M) …` | İtalyanca replik (diyalog), kadın / erkek |
+# | `(repeat [x2] [slow] [F/M]) …` | İtalyanca örnek + tekrar boşluğu, 1–3 kez; `slow` = ek tekrarlar yavaş okunur |
+# | `(prompt [x2] [F/M]) Türkçe \|\| Italiano` | Türkçe yönerge → cevap boşluğu → İtalyanca → tekrar boşluğu |
+# | `(build) zione \| iscrizione` | parça parça kurma, her parça + tekrar boşluğu |
+# | `(pause 2)` · `(section) Başlık` | sessizlik · döküm işareti |
+# 
+# `F` ya da `M` verilmezse `repeat`/`prompt` sesleri kendiliğinden kadın/erkek sırayla değişir.
+
+# In[ ]:
+
+
+LESSONS = {}
+
+LESSONS["C1_Ders53_Psicologia_di_un_campione"] = r"""
+#####################################################################
+# İTALYANCA C1 — Ders 53: La psicologia di un campione
+# Konular: tecnica dell'intervista: domanda aperta, rilancio, silenzio · che cosa ha provato quando, mi riporti a quel momento · eludere, sviare, aprirsi · il cedimento, la tenuta, la pressione · avere la meglio
+#####################################################################
+(section) Apertura
+(narrator) {Italiano, livello C uno. Lezione cinquantatré: La psicologia di un campione.}
+(narrator) {Livia intervista Damiano, ex campione olimpico di canottaggio, che a ventisette anni si fermò a metà gara. Non ne ha mai parlato. Si danno del lei.}
+(narrator) {Ascoltate il dialogo.}
+(pause 1)
+(it F) Mi riporti a quel mattino.
+(it M) C'era il sole, acqua piatta. Tutto come da programma.
+(it F) E dentro?
+(it M) Dentro, niente. Gliel'ho detto: un crampo.
+(it F) Il medico, quel giorno, scrisse "nessuna lesione".
+(it M) I medici scrivono tante cose.
+(it F) ...
+(it M) ... Lei sta zitta apposta.
+(it F) Sì.
+(it M) Va bene. Ero in testa. Mancavano ottocento metri. E mi sono sentito dire: "E poi?". Una voce normale, come al telefono. E poi, Damiano?
+(it F) E lei che cosa ha risposto?
+(it M) Non avevo una risposta. Avevo solo i remi. Li ho alzati dall'acqua.
+(it F) Chi ha avuto la meglio, quel giorno?
+(it M) Quello che è passato primo. Un norvegese. ... E forse anch'io. Ma ci ho messo undici anni a capirlo.
+(pause 1)
+(narrator) {Di nuovo, con attenzione al tono.}
+(pause 1)
+(it F) Mi riporti a quel mattino.
+(it M) C'era il sole, acqua piatta. Tutto come da programma.
+(it F) E dentro?
+(it M) Dentro, niente. Gliel'ho detto: un crampo.
+(it F) Il medico, quel giorno, scrisse "nessuna lesione".
+(it M) I medici scrivono tante cose.
+(it F) ...
+(it M) ... Lei sta zitta apposta.
+(it F) Sì.
+(it M) Va bene. Ero in testa. Mancavano ottocento metri. E mi sono sentito dire: "E poi?". Una voce normale, come al telefono. E poi, Damiano?
+(it F) E lei che cosa ha risposto?
+(it M) Non avevo una risposta. Avevo solo i remi. Li ho alzati dall'acqua.
+(it F) Chi ha avuto la meglio, quel giorno?
+(it M) Quello che è passato primo. Un norvegese. ... E forse anch'io. Ma ci ho messo undici anni a capirlo.
+(pause 1.5)
+(section) Ripasso
+(narrator) {Prima, un ripasso. Sentite il turco, dite la frase italiana.}
+(prompt) Şarap mantar kokuyor, geri gönderelim. || Il vino sa di tappo: rimandiamolo indietro.
+(prompt) Kahve yanık kokuyor, fazla kavrulmuş. || Il caffè sa di bruciato: è stato tostato troppo.
+(prompt) Yalanı hemen sezdi: sezgisi güçlü. || Ha fiutato subito la bugia: ha buon naso.
+(prompt) Zeytinler toplandığı gün sıkılıyor. || Le olive vengono frante il giorno stesso della raccolta.
+(prompt) Işıktan ve ısıdan uzak saklanmalı. || Va conservato al riparo dalla luce e dal calore.
+(prompt) Renk hiçbir şey kanıtlamaz, bardak bu yüzden mavi. || Il colore non prova nulla: per questo il bicchiere è blu.
+(prompt) Tatlılık ile acılık dengede. || Dolcezza e amarezza sono in equilibrio.
+(prompt) Berrak, altın yansımalı bir yeşil. || Un verde limpido, dai riflessi dorati.
+(prompt) Boğazda acılı bir bitişle kapanıyor. || Chiude con un finale piccante in gola.
+(prompt) Badem ve enginar notaları algılanıyor. || Si percepiscono note di mandorla e di carciofo.
+(prompt) Açlıktan doğmuş bir yemek, bugün lüks sayılıyor. || Un piatto nato dalla fame, oggi considerato di lusso.
+(prompt) Porsiyon kuyumcu işi, hesap da öyle. || La porzione è da gioielliere, e il conto anche.
+(prompt) Nohut kremasının üzerine yerleştirilmiş bir balık || Un pesce adagiato su una crema di ceci
+(prompt) Tatlı ile acı arasındaki karşıtlık damağı şaşırtıyor. || Il contrasto tra dolce e amaro sorprende il palato.
+(prompt) Hamur ipek gibi ince, içi cömert. || La sfoglia è sottile come seta, il ripieno generoso.
+(prompt) Final yükselmiyor, sönüyor: bir pianissimo. || Il finale non cresce, si spegne: un pianissimo.
+(prompt) Piyanonun tuşları arasında kalan notalar var. || Ci sono note che stanno tra un tasto e l'altro.
+(prompt) Sesler birbirini kovalıyor ve iç içe geçiyor. || Le voci si rincorrono e si intrecciano.
+(prompt) Nota bilmez, kulaktan çalar. || Non sa leggere la musica, suona a orecchio.
+(pause 1)
+(section) L'arte di domandare
+(narrator) {La domanda chiusa ottiene un sì; quella aperta, una storia. E il silenzio è la domanda più forte.} Açık soru: {la domanda aperta}. Üstüne gitmek, soruyu sürdürmek: {incalzare}. Lafı değiştirmek: {sviare il discorso}.
+(build F) mi riporti a | Mi riporti a quel momento.
+(prompt) Beni o ana götürün. || Mi riporti a quel momento.
+(prompt) Kürekleri kaldırdığınızda ne hissettiniz? || Che cosa ha provato quando ha alzato i remi?
+(prompt) Bir adım geriye gidelim. || Facciamo un passo indietro.
+(prompt) Lafı değiştiriyorsunuz, farkındayım. || Sta sviando il discorso, me ne accorgo.
+(prompt) Yanıt vermek istemiyorsanız bunu da yazabilirim. || Se preferisce non rispondere, posso scrivere anche questo.
+(pause 1)
+(section) La testa di chi vince
+(narrator) {Si parla di tenuta mentale, di pressione, di cedimento, di vuoto dopo la vittoria.} Dayanıklılık: {la tenuta}. Çöküş: {il cedimento}. Takıntı: {l'ossessione}. Sinirine yenilmek: {farsi prendere dal panico}.
+(prompt) Zafer üç dakika sürdü, boşluk üç yıl. || La vittoria durò tre minuti, il vuoto tre anni.
+(prompt) Rakibimden değil, babamı düş kırıklığına uğratmaktan korkuyordum. || Non temevo l'avversario: temevo di deludere mio padre.
+(build M) reggere la pressione | non tutti reggono la pressione
+(prompt) Herkes baskıya dayanamaz. || Non tutti reggono la pressione.
+(prompt) Kaybetmeyi öğrenmeden kazanmayı bilemezsin. || Non sa vincere chi non ha imparato a perdere.
+(prompt) Yardım istemek bir zayıflık değildir. || Chiedere aiuto non è una debolezza.
+(pause 1)
+(section) Aprire una domanda chiusa
+(narrator) {La domanda ottiene un sì o un no. Trasformatela.}
+(narrator) {Aveva paura?}
+(prompt) Açık soruya çevirin: korkuyu nasıl tarif edersiniz? || Come descriverebbe quella paura?
+(narrator) {È stato difficile smettere?}
+(prompt) Açık soruya çevirin: bıraktığınızın ertesi günü nasıldı? || Com'è stato il giorno dopo aver smesso?
+(narrator) {Suo padre era severo?}
+(prompt) Açık soruya çevirin: babanız size ne derdi? || Che cosa le diceva suo padre?
+(pause 1)
+(section) Ascolto: gli ottocento metri
+(narrator) {Damiano, da solo, davanti al registratore che Livia ha lasciato acceso. Ascoltate.}
+(it M) Adesso alleno i ragazzini, il martedì e il giovedì. Non cronometro niente. La settimana scorsa uno di dieci anni ha smesso di remare in mezzo al lago.
+(it M) Tutti gli altri avanti, lui fermo. L'ho raggiunto con il motoscafo e ho pensato: ecco, ci siamo. Gli ho chiesto: "Che succede?". Mi ha detto:
+(it M) "C'è un airone". C'era un airone. L'abbiamo guardato per cinque minuti, finché non è volato via. Poi lui ha ripreso i remi.
+(it M) È arrivato ultimo e contentissimo. Io ci ho messo undici anni a tornare in barca. A lui è bastato un airone.
+(narrator) {Riascoltate.}
+(pause 1)
+(it M) Adesso alleno i ragazzini, il martedì e il giovedì. Non cronometro niente. La settimana scorsa uno di dieci anni ha smesso di remare in mezzo al lago.
+(it M) Tutti gli altri avanti, lui fermo. L'ho raggiunto con il motoscafo e ho pensato: ecco, ci siamo. Gli ho chiesto: "Che succede?". Mi ha detto:
+(it M) "C'è un airone". C'era un airone. L'abbiamo guardato per cinque minuti, finché non è volato via. Poi lui ha ripreso i remi.
+(it M) È arrivato ultimo e contentissimo. Io ci ho messo undici anni a tornare in barca. A lui è bastato un airone.
+(pause 1)
+(narrator) {Quali giorni allena i ragazzini?}
+(prompt) Salı ve perşembe. || Il martedì e il giovedì.
+(narrator) {Perché il bambino si è fermato?}
+(prompt) Bir balıkçıl görmüş. || Ha visto un airone.
+(narrator) {Come è arrivato al traguardo?}
+(prompt) Sonuncu ve çok mutlu. || Ultimo e contentissimo.
+(pause 1)
+(section) Modo di dire: avere la meglio
+(narrator) {Prevalere su qualcuno o qualcosa.} Galip gelmek, üstün gelmek. {Al contrario: avere la peggio.}
+(prompt) Sonunda merak korkuya galip geldi. || Alla fine la curiosità ha avuto la meglio sulla paura.
+(prompt) Tartışmada her zaman o üstün gelir. || Nelle discussioni è sempre lui ad avere la meglio.
+(section) Tutto insieme
+(narrator) {E ora le frasi di oggi, in ordine sparso.}
+(prompt) Sonunda merak korkuya galip geldi. || Alla fine la curiosità ha avuto la meglio sulla paura.
+(prompt) Yardım istemek bir zayıflık değildir. || Chiedere aiuto non è una debolezza.
+(prompt) Yanıt vermek istemiyorsanız bunu da yazabilirim. || Se preferisce non rispondere, posso scrivere anche questo.
+(prompt) Beni o ana götürün. || Mi riporti a quel momento.
+(prompt) Lafı değiştiriyorsunuz, farkındayım. || Sta sviando il discorso, me ne accorgo.
+(prompt) Bir adım geriye gidelim. || Facciamo un passo indietro.
+(prompt) Kaybetmeyi öğrenmeden kazanmayı bilemezsin. || Non sa vincere chi non ha imparato a perdere.
+(prompt) Zafer üç dakika sürdü, boşluk üç yıl. || La vittoria durò tre minuti, il vuoto tre anni.
+(prompt) Kürekleri kaldırdığınızda ne hissettiniz? || Che cosa ha provato quando ha alzato i remi?
+(prompt) Tartışmada her zaman o üstün gelir. || Nelle discussioni è sempre lui ad avere la meglio.
+(prompt) Herkes baskıya dayanamaz. || Non tutti reggono la pressione.
+(prompt) Rakibimden değil, babamı düş kırıklığına uğratmaktan korkuyordum. || Non temevo l'avversario: temevo di deludere mio padre.
+(section) Tocca a voi
+(narrator) {Adesso tocca a voi.}
+(narrator) {Intervistate Damiano. Attenzione: è bravissimo a sviare. Datevi del lei.}
+(it M) Che cosa vuole sapere? C'era il sole.
+(prompt) Sizi o ana götürsün. || Mi riporti a quel momento.
+(it M) Bella acqua. E il suo giornale come va?
+(prompt) Lafı değiştiriyor, farkındasınız. || Sta sviando il discorso, me ne accorgo.
+(it M) ... È vero. Avevo un crampo.
+(prompt) Kürekleri kaldırdığında ne hissetmiş? || Che cosa ha provato quando ha alzato i remi?
+(it M) Sollievo. Non l'ho mai detto a nessuno.
+(prompt) Ve kim galip gelmiş? || E chi ha avuto la meglio?
+(it M) L'airone. Ma questa è un'altra storia.
+(section) Il dialogo, ancora
+(narrator) {Riascoltiamo il dialogo iniziale.}
+(pause 1)
+(it F) Mi riporti a quel mattino.
+(it M) C'era il sole, acqua piatta. Tutto come da programma.
+(it F) E dentro?
+(it M) Dentro, niente. Gliel'ho detto: un crampo.
+(it F) Il medico, quel giorno, scrisse "nessuna lesione".
+(it M) I medici scrivono tante cose.
+(it F) ...
+(it M) ... Lei sta zitta apposta.
+(it F) Sì.
+(it M) Va bene. Ero in testa. Mancavano ottocento metri. E mi sono sentito dire: "E poi?". Una voce normale, come al telefono. E poi, Damiano?
+(it F) E lei che cosa ha risposto?
+(it M) Non avevo una risposta. Avevo solo i remi. Li ho alzati dall'acqua.
+(it F) Chi ha avuto la meglio, quel giorno?
+(it M) Quello che è passato primo. Un norvegese. ... E forse anch'io. Ma ci ho messo undici anni a capirlo.
+(pause 1.5)
+(narrator) {Fine della lezione cinquantatré. Alla prossima!}
+"""
+
+
+# ## 4 · Deneme hesabı (ses yok) — seslendirmeden önce süreyi kontrol edin
+
+# In[ ]:
+
+
+import os
+
+CFG["CACHE_DIR"] = os.path.expanduser("~/ItalianTTS_cache")
+
+tts = LessonTTS(CFG)
+for part, script in LESSONS.items():
+    events = tts.parse(script)
+    sec, counts = tts.estimate(events)
+    print(f"{part}: tahmini {sec/60:.1f} dk  | {counts.get('prompt',0)} soru | {len(tts.jobs_for(events))} farklı klip")
+
+
+# ## 5 · MP3 ve dökümü üretin
+
+# In[ ]:
+
+
+from IPython.display import Audio, display
+import os
+outputs = []
+for part, script in LESSONS.items():
+    name = part
+    mp3, txt = tts.build(script, f"{name}.mp3")
+    outputs += [mp3, txt]
+    display(Audio(mp3))
+    print(os.path.abspath(mp3))
+
+
+
+# ## 6 · Videoları üretin (konuşmacılı ve altyazılı MP4)
+# 
+# 5. bölümün her MP3'ün yanına yazdığı `_timeline.json` dosyası gerekir. Zaman çizelgesi yoksa önce 5. bölümü yeniden çalıştırın; klipler önbellekten geldiği için hızlıdır.
+# 
+# * Konuşan kişi aydınlanır, ağzı sesin şiddetini izler.
+# * Altyazılar: İtalyanca altın, Türkçe beyaz. Anlatımın içindeki İtalyanca kelimeler de altın renklidir.
+# * Cevap ve tekrar boşluklarında **Tocca a te!** (sıra sizde) ya da **Ripeti!** (tekrarlayın) rozeti ve bir geri sayım çubuğu görünür.
+# * 30 dakikalık bir dersin videosu yaklaşık 2 dakikada üretilir. MP4, MP3'ün yanına kaydedilir.
+
+# In[ ]:
+
+
+# ---------------------------------------------------------------------------
+# Ders videosu: üç konuşmacı (anlatıcı, kadın, erkek) + altyazılar.
+# MP3 ve motorun onun yanına yazdığı *_timeline.json gerekir.
+# ---------------------------------------------------------------------------
+import os, re, json, math, bisect, subprocess
+import numpy as np
+from PIL import Image, ImageDraw, ImageFont
+from pydub import AudioSegment
+
+VW, VH = 1280, 720
+
+PALETTE = dict(
+    bg_top=(24, 32, 48), bg_bot=(44, 58, 84), panel=(12, 16, 26),
+    it=(255, 206, 84), tr=(225, 230, 240), dim=(120, 130, 150),
+    skin=(242, 200, 166), skin_dim=(196, 172, 156),
+)
+SPEAKERS = {   # anahtar: (etiket, x merkezi, vurgu rengi)
+    "N": ("Anlatıcı", 0.22, (110, 170, 255)),
+    "F": ("Donna",    0.50, (255, 120, 150)),
+    "M": ("Uomo",     0.78, (90, 210, 150)),
+}
+
+_FONT_CANDIDATES = [
+    "/System/Library/Fonts/Supplemental/Arial.ttf",            # macOS
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/Library/Fonts/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",          # Linux
+    "C:/Windows/Fonts/arial.ttf",                               # Windows
+]
+_BOLD_CANDIDATES = [
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+]
+
+
+def _font(size, bold=False):
+    for p in (_BOLD_CANDIDATES if bold else []) + _FONT_CANDIDATES:
+        if os.path.exists(p):
+            return ImageFont.truetype(p, size)
+    return ImageFont.load_default(size=size)
+
+
+class LessonVideo:
+    def __init__(self, mp3, timeline_json=None, fps=12):
+        self.mp3 = mp3
+        tl = timeline_json or os.path.splitext(mp3)[0] + "_timeline.json"
+        with open(tl, encoding="utf-8") as f:
+            data = json.load(f)
+        self.title = 'İtalyanca C1 · Ders 53 · La psicologia di un campione'
+        self.segs = data["segments"]
+        self.t0s = [s["t0"] for s in self.segs]
+        self.duration = data["duration"]
+        self.fps = fps
+        # ağızlar için ses şiddeti, her video karesi için bir değer
+        a = AudioSegment.from_file(mp3).set_channels(1).set_frame_rate(8000)
+        x = np.array(a.get_array_of_samples(), dtype=np.float32)
+        hop = 8000 // fps
+        n = len(x) // hop
+        rms = np.sqrt(np.mean(x[: n * hop].reshape(n, hop) ** 2, axis=1))
+        self.env = np.clip(rms / (np.percentile(rms[rms > 0], 95) + 1e-9), 0, 1) if n else np.zeros(1)
+        self.f = dict(title=_font(26, True), sec=_font(22), label=_font(24, True),
+                      it=_font(44, True), tr=_font(30), badge=_font(30, True))
+        self.bg = self._background()
+
+    # ---------------------------------------------------------------- drawing
+    def _background(self):
+        img = Image.new("RGB", (VW, VH))
+        top, bot = np.array(PALETTE["bg_top"]), np.array(PALETTE["bg_bot"])
+        grad = (top[None, :] + (bot - top)[None, :] * np.linspace(0, 1, VH)[:, None]).astype(np.uint8)
+        img.paste(Image.fromarray(np.repeat(grad[:, None, :], VW, axis=1)))
+        return img
+
+    def _person(self, d, key, active, mouth, t):
+        label, fx, accent = SPEAKERS[key]
+        cx, cy, r = int(fx * VW), 175, 74
+        bounce = int(6 * mouth) if active else 0
+        cy -= bounce
+        skin = PALETTE["skin"] if active else PALETTE["skin_dim"]
+        body = accent if active else tuple(int(c * 0.45) for c in accent)
+        if active:   # hale
+            for k in range(4, 0, -1):
+                rr = r + 10 + 7 * k
+                col = tuple(int(c * (0.12 + 0.04 * (4 - k))) + 20 for c in accent)
+                d.ellipse([cx - rr, cy - rr, cx + rr, cy + rr], fill=col)
+        # gövde
+        d.rounded_rectangle([cx - 90, cy + r - 5, cx + 90, cy + r + 105], radius=55, fill=body)
+        # başın arkasındaki saç
+        hair = (70, 45, 30) if active else (88, 74, 66)
+        if key == "F":
+            d.rounded_rectangle([cx - r - 14, cy - r - 10, cx + r + 14, cy + r + 40], radius=70, fill=hair)
+        # baş
+        d.ellipse([cx - r, cy - r, cx + r, cy + r], fill=skin)
+        if key == "M":
+            d.chord([cx - r, cy - r - 6, cx + r, cy + r - 40], 180, 360, fill=hair)
+        if key == "F":
+            d.chord([cx - r, cy - r - 8, cx + r, cy + 10], 180, 360, fill=hair)
+            for sx in (-1, 1):
+                d.ellipse([cx + sx * (r - 4) - 6, cy + 18, cx + sx * (r - 4) + 6, cy + 30], fill=accent)
+        if key == "N":
+            d.chord([cx - r, cy - r - 4, cx + r, cy + r - 52], 180, 360, fill=(90, 90, 100) if active else (80, 80, 84))
+            d.arc([cx - r - 10, cy - r - 10, cx + r + 10, cy + r + 10], 200, 340, fill=(40, 40, 50), width=8)
+            for sx in (-1, 1):   # kulaklık
+                d.rounded_rectangle([cx + sx * (r + 2) - 12, cy - 22, cx + sx * (r + 2) + 12, cy + 22], radius=8, fill=(40, 40, 50))
+        # gözler (birkaç saniyede bir kırpılır)
+        blink = (t % 4.3) < 0.15
+        for sx in (-1, 1):
+            ex, ey = cx + sx * 28, cy - 12
+            if blink:
+                d.line([ex - 10, ey, ex + 10, ey], fill=(40, 30, 30), width=4)
+            else:
+                d.ellipse([ex - 9, ey - 11, ex + 9, ey + 11], fill="white")
+                d.ellipse([ex - 5, ey - 5, ex + 5, ey + 7], fill=(40, 30, 30))
+        if key == "N":   # gözlük
+            for sx in (-1, 1):
+                ex = cx + sx * 28
+                d.ellipse([ex - 18, cy - 30, ex + 18, cy + 6], outline=(40, 40, 50), width=4)
+            d.line([cx - 10, cy - 14, cx + 10, cy - 14], fill=(40, 40, 50), width=4)
+        if key == "M":   # bıyık
+            d.chord([cx - 30, cy + 14, cx + 30, cy + 36], 180, 360, fill=hair)
+        # ağız
+        h = 4 + int(30 * mouth) if active else 4
+        my = cy + 40
+        d.rounded_rectangle([cx - 24, my - h // 2, cx + 24, my + h // 2], radius=min(12, h // 2 + 1),
+                            fill=(150, 40, 50) if h > 6 else (120, 60, 60))
+        # etiket
+        tw = d.textlength(label, font=self.f["label"])
+        d.text((cx - tw / 2, 362), label, font=self.f["label"],
+               fill=accent if active else PALETTE["dim"])
+
+    def _wrap_tokens(self, d, tokens, font, maxw):
+        """tokens: (kelime, renk) listesi. maxw genişliğine sığan satırları döndürür."""
+        lines, cur, w = [], [], 0
+        space = d.textlength(" ", font=font)
+        for word, col in tokens:
+            ww = d.textlength(word, font=font)
+            if cur and w + space + ww > maxw:
+                lines.append(cur); cur, w = [], 0
+            cur.append((word, col)); w += (space if len(cur) > 1 else 0) + ww
+        if cur:
+            lines.append(cur)
+        return lines
+
+    def _draw_lines(self, d, lines, font, y, lh):
+        space = d.textlength(" ", font=font)
+        for line in lines:
+            tw = sum(d.textlength(wd, font=font) for wd, _ in line) + space * (len(line) - 1)
+            x = (VW - tw) / 2
+            for wd, col in line:
+                d.text((x, y), wd, font=font, fill=col)
+                x += d.textlength(wd, font=font) + space
+            y += lh
+        return y
+
+    def _subtitles(self, d, seg):
+        d.rounded_rectangle([40, 470, VW - 40, VH - 30], radius=24, fill=PALETTE["panel"])
+        maxw = VW - 140
+        if seg.get("rich"):   # anlatıcı cümlesi: Türkçe beyaz, İtalyanca altın
+            toks = []
+            for lang, chunk in seg["rich"]:
+                col = PALETTE["it"] if lang == "it" else PALETTE["tr"]
+                toks += [(w, col) for w in chunk.split()]
+            font = self.f["tr"]
+            lines = self._wrap_tokens(d, toks, font, maxw)
+            if len(lines) > 4:
+                font = _font(24); lines = self._wrap_tokens(d, toks, font, maxw)
+            lh = font.size + 10
+            y = 470 + (VH - 30 - 470 - lh * len(lines)) / 2
+            self._draw_lines(d, lines[:5], font, y, lh)
+            return
+        it, tr = seg.get("it", ""), seg.get("tr", "")
+        blocks = []
+        if it:
+            blocks.append(self._wrap_tokens(d, [(w, PALETTE["it"]) for w in it.split()], self.f["it"], maxw)[:3])
+        if tr:
+            tr_show = re.sub(r"^Şöyle deyin:\s*", "", tr) if it else tr
+            blocks.append(self._wrap_tokens(d, [(w, PALETTE["tr"]) for w in tr_show.split()], self.f["tr"], maxw)[:2])
+        fonts = ([self.f["it"]] if it else []) + ([self.f["tr"]] if tr else [])
+        total = sum((f.size + 12) * len(b) for f, b in zip(fonts, blocks)) + 10 * (len(blocks) - 1)
+        y = 470 + (VH - 30 - 470 - total) / 2
+        for f, b in zip(fonts, blocks):
+            y = self._draw_lines(d, b, f, y, f.size + 12) + 10
+
+    def _badge(self, d, seg, t_ms):
+        text = "Tocca a te!" if seg["mode"] == "answer" else "Ripeti!"
+        col = (255, 170, 60) if seg["mode"] == "answer" else (120, 200, 255)
+        tw = d.textlength(text, font=self.f["badge"])
+        d.rounded_rectangle([VW / 2 - tw / 2 - 26, 406, VW / 2 + tw / 2 + 26, 452], radius=23, fill=col)
+        d.text((VW / 2 - tw / 2, 412), text, font=self.f["badge"], fill=(20, 20, 30))
+        frac = 1 - (t_ms - seg["t0"]) / max(1, seg["t1"] - seg["t0"])
+        d.rounded_rectangle([60, 476, 60 + (VW - 120) * max(0, frac), 484], radius=4, fill=col)
+
+    def frame(self, t_ms):
+        i = max(0, bisect.bisect_right(self.t0s, t_ms) - 1)
+        seg = self.segs[i] if self.segs else dict(who=None, mode="pause", sec="")
+        # metinsiz kısa sessizliklerde önceki altyazıyı koru
+        sub = seg
+        if not (seg.get("it") or seg.get("tr") or seg.get("rich")) and i > 0 and seg["mode"] == "pause" and seg["t1"] - seg["t0"] < 2500:
+            sub = self.segs[i - 1]
+        fi = min(int(t_ms / 1000 * self.fps), len(self.env) - 1)
+        mouth = float(self.env[fi]) if fi >= 0 else 0.0
+        img = self.bg.copy()
+        d = ImageDraw.Draw(img)
+        d.text((40, 24), self.title, font=self.f["title"], fill=PALETTE["tr"])
+        if seg.get("sec"):
+            tw = d.textlength(seg["sec"], font=self.f["sec"])
+            d.text((VW - 40 - tw, 28), seg["sec"], font=self.f["sec"], fill=PALETTE["dim"])
+        for key in ("N", "F", "M"):
+            self._person(d, key, seg.get("who") == key, mouth, t_ms / 1000)
+        if sub.get("it") or sub.get("tr") or sub.get("rich"):
+            self._subtitles(d, sub)
+        if seg["mode"] in ("answer", "repeat"):
+            self._badge(d, seg, t_ms)
+        return img
+
+    # ---------------------------------------------------------------- render
+    def render(self, out_mp4=None, start_s=0, dur_s=None, crf=24):
+        out_mp4 = out_mp4 or os.path.splitext(self.mp3)[0] + ".mp4"
+        end_ms = self.duration if dur_s is None else min(self.duration, (start_s + dur_s) * 1000)
+        n = int((end_ms - start_s * 1000) / 1000 * self.fps)
+        ff = AudioSegment.converter or "ffmpeg"
+        cmd = [ff, "-y", "-loglevel", "error",
+               "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{VW}x{VH}", "-r", str(self.fps), "-i", "-",
+               "-ss", str(start_s), "-t", str(n / self.fps), "-i", self.mp3,
+               "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf), "-pix_fmt", "yuv420p",
+               "-c:a", "aac", "-b:a", "96k", "-shortest", out_mp4]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+        last_key, last_bytes = None, None
+        for k in range(n):
+            t = start_s * 1000 + k * 1000 / self.fps
+            i = max(0, bisect.bisect_right(self.t0s, t) - 1)
+            seg = self.segs[i]
+            fi = min(int(t / 1000 * self.fps), len(self.env) - 1)
+            key = (i, round(float(self.env[fi]) * 8) if seg.get("who") else 0,
+                   (t / 1000 % 4.3) < 0.15,
+                   int(40 * (t - seg["t0"]) / max(1, seg["t1"] - seg["t0"])) if seg["mode"] in ("answer", "repeat") else 0)
+            if key != last_key:   # aynı kareler (sessizlikler) yalnızca bir kez çizilir
+                last_bytes = self.frame(t).tobytes(); last_key = key
+            proc.stdin.write(last_bytes)
+            if k % (self.fps * 120) == 0:
+                print(f"   {k / self.fps / 60:5.1f} / {n / self.fps / 60:.1f} dk", end="\r")
+        proc.stdin.close(); proc.wait()
+        print(f"🎬 {out_mp4}  ({n / self.fps / 60:.1f} dk)")
+        return out_mp4
+
+
+# In[ ]:
+
+
+import os
+
+# Her MP3 için bir MP4 üretir
+videos = []
+for m in [x for x in outputs if x.endswith(".mp3")]:
+    videos.append(LessonVideo(m).render())
+    print(os.path.abspath(videos[-1]))
+
+
+# ## 7 · Sıradaki dersi hazırlamak
+# 
+# Bu defteri kopyalayın, `LESSON_NAME` değerini değiştirin ve ders metnini yenisiyle değiştirin. Bir yapay zekâ asistanıyla iyi çalışan bir istek:
+# 
+# > *[konu]* üzerine, **C1** düzeyinde, yaklaşık 30 dakikalık, dinle–cevapla–tekrarla türünde bir İtalyanca ders yaz. Etiketler: `(narrator)`, `(it F)`, `(it M)`, `(repeat x2 slow)`, `(prompt) Türkçe || Italiano`, `(build) a | b | c`, `(pause n)`, `(section)`. Anlatım kısa ve sade Türkçe cümlelerle olsun; anlatımın içindeki İtalyanca kelimeleri `{süslü parantez}` içine al. 10–14 satırlık bir diyalogla başla, uzun kelimeleri parça parça kurdur, yaklaşık 90 yönerge kullan, her yeni cümleyi giderek artan aralıklarla 2–4 kez yeniden sor, önceki dersten 10–15 cümleyi tekrar kullan, bir canlandırma ekle ve sonda diyaloğu yeniden dinlet.
+# 
+# İpuçları
+# * Çok hızlı ya da yavaş mı? `PAUSE_SCALE` değerini değiştirin (bütün boşlukları ölçekler); metni düzenlemeniz gerekmez.
+# * Uzun cümlelerde boşluk en çok `MAX_ANSWER_MS` olur; daha çok zaman gerekiyorsa artırın.
+# * `edge-tts`, bir sesli okuma hizmetinin resmî olmayan bir istemcisidir; çalışmazsa `ENGINE="gtts"` yapın (tek İtalyanca ses, kadın/erkek ayrımı yok).
